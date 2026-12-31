@@ -24,10 +24,14 @@ const inside = (parent, child) => {
 };
 
 export function defaultHome() {
+  // Keep state, cookies and run.lock on D: (avoid C: profile bloat and cross-drive locks).
   return process.platform === "win32"
-    ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "AgentRouterCheckin")
+    ? (process.env.AGENTROUTER_CHECKIN_HOME || "D:/MagpieData/agentrouter")
     : path.join(os.homedir(), ".local", "share", "agentrouter-checkin");
 }
+
+// Temporary ACL round-trip files also live on D: rather than os.tmpdir() (C:).
+const ACL_TMP_DIR = process.env.AGENTROUTER_ACL_TMP || "D:/MagpieData/agentrouter/tmp";
 
 async function outsideGit(directory) {
   for (let current = directory; ; current = path.dirname(current)) {
@@ -52,7 +56,8 @@ async function windowsPermissions(home, initialize) {
     }
     // Native signed Windows utilities only; no execution-policy bypass or scripts.
     // /save exports security descriptors, never file contents or credentials.
-    temporary = await fs.mkdtemp(path.join(os.tmpdir(), "ar-acl-"));
+    await fs.mkdir(ACL_TMP_DIR, { recursive: true });
+    temporary = await fs.mkdtemp(path.join(ACL_TMP_DIR, "ar-acl-"));
     // A native round-trip resolves aliases such as LA for this exact SID only.
     // Never allow LA globally or infer local identity from a SID suffix.
     await exec(icacls, [temporary, "/grant:r", "*" + sid + ":(OI)(CI)F", "/inheritance:r"], options);
@@ -75,11 +80,16 @@ async function windowsPermissions(home, initialize) {
       if (!isPrivateWindowsAcl(descriptor, currentTrustee)) fail("UNSAFE_WINDOWS_PERMISSIONS");
     }
   } catch { fail("UNSAFE_WINDOWS_PERMISSIONS"); }
-  finally { if (temporary) await fs.rm(temporary, { recursive: true, force: true }); }
+  finally {
+    if (temporary) await fs.rm(temporary, { recursive: true, force: true });
+    try { await fs.rm(ACL_TMP_DIR, { recursive: false, force: true }); } catch {}
+  }
 }
 
 async function homePath(home, create = false) {
   const resolved = path.resolve(home);
+  // Never point local-checkin home at the plugin source repo itself, including
+  // D:/MagpieData/agentrouter (which is outside REPO).
   if (inside(REPO, resolved) || resolved === path.parse(resolved).root) fail("UNSAFE_HOME");
   await outsideGit(resolved);
   if (create) await fs.mkdir(resolved, { recursive: true, mode: 0o700 });

@@ -1356,20 +1356,37 @@ function balanceUsage(provider, bal) {
   };
 }
 
+const nextBeijingMidnightMs = (now = Date.now()) => {
+  const bj = new Date(now + 8 * 3600_000);
+  return Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate() + 1, 0, 0, 0, 0) - 8 * 3600_000;
+};
+
 // A completed login and a confirmed reward are different results.
 function checkinResult(checkedIn) {
-  if (checkedIn === true) return { outcome: "claimed", message: "AgentRouter：站点确认本次登录签到成功，新增额度已到账" };
-  if (checkedIn === false) return { outcome: "done", message: "AgentRouter：已完成登录，站点返回本次未新增签到额度（checked_in=false）" };
-  return { outcome: "failed", message: "AgentRouter：登录成功但站点未返回有效签到标记，无法确认额度发放" };
+  const until = nextBeijingMidnightMs();
+  if (checkedIn === true) return { outcome: "claimed", message: "AgentRouter：站点确认本次登录签到成功，新增额度已到账", until };
+  if (checkedIn === false) return { outcome: "done", message: "AgentRouter：已完成登录，站点返回本次未新增签到额度（checked_in=false）", until };
+  return { outcome: "failed", message: "AgentRouter：登录成功但站点未返回有效签到标记，无法确认额度发放", until: Date.now() + 60 * 60_000 };
 }
 
 const CAPTCHA = Symbol("captcha");
 
 async function checkinPayload(response) {
   const { json, text } = await jsonOrText(response);
+  if (response.status === 429) {
+    const err = new Error("site-rate-limited");
+    err.httpStatus = 429;
+    err.retryAfter = Number(response.headers.get("retry-after")) || 0;
+    throw err;
+  }
+  // Aliyun WAF / risk control can answer 403 HTML without a captcha keyword in JSON;
+  // treat WAF blocks as captcha (waits on the user), NEVER sign-in expired.
+  if (response.status === 403 && /aliyun|waf|punish|bixi|安全验证|拦截|access denied|forbidden|cf-ray|cloudflare/i.test(text)) {
+    throw CAPTCHA;
+  }
   if (response.ok ? json?.success === true : ![400, 401, 403].includes(response.status)) return json;
   const message = json ? json.message ?? json.msg ?? "" : text;
-  if (!/验证码|滑块验证|人机验证|\b(?:captcha|hcaptcha|recaptcha)\b|cf-turnstile|aliyunCaptcha|aliyun_waf_aa/i.test(message)) return json;
+  if (!/验证码|滑块验证|人机验证|安全验证|\b(?:captcha|hcaptcha|recaptcha)\b|cf-turnstile|aliyunCaptcha|aliyun_waf/i.test(message)) return json;
   // A verification service outage cannot be resolved by a manual challenge.
   if (/(?:验证码|滑块验证|人机验证)(?:服务|接口|系统)?(?:当前|暂时?)?(?:不可用|故障|维护|异常|繁忙|超时|加载失败)/.test(message)
       || /\b(?:captcha|hcaptcha|recaptcha)(?: service| provider| server)?(?: is)?(?: temporarily| currently)? (?:unavailable|not available|offline|down|unreachable|under maintenance|timed out)\b/i.test(message)) {
@@ -1379,7 +1396,12 @@ async function checkinPayload(response) {
 }
 
 function captchaResult() {
-  return { outcome: "captcha", message: "AgentRouter：需要验证码，请在浏览器完成验证后手动签到" };
+  return {
+    outcome: "captcha",
+    signIn: "kept",
+    until: Date.now() + 6 * 3600_000,
+    message: "AgentRouter：需要验证码或触发 WAF 人机验证（非登录失效），请在浏览器完成验证后手动签到",
+  };
 }
 
 function checkinAccount(provider, auth, cacheKey, { usageCache, checkins }) {
@@ -1428,18 +1450,18 @@ function checkinAccount(provider, auth, cacheKey, { usageCache, checkins }) {
 async function githubCheckin(provider, auth, parsed, signal) {
   const expectedId = userId(auth);
   if (!/^[1-9][0-9]*$/.test(expectedId)) {
-    return { outcome: "ineligible", message: "AgentRouter：GitHub 自动签到需要本站用户 ID，以校验登录账号" };
+    return { outcome: "ineligible", message: "AgentRouter：GitHub 自动签到需要本站用户 ID，以校验登录账号", until: nextBeijingMidnightMs() };
   }
   if (parsed.error || !parsed.cookie) {
-    return { outcome: "ineligible", message: "AgentRouter：" + (parsed.error || "GitHub 自动签到需要 GitHub 登录 Cookie，可稍后重新配置") };
+    return { outcome: "ineligible", message: "AgentRouter：" + (parsed.error || "GitHub 自动签到需要 GitHub 登录 Cookie，可稍后重新配置"), until: nextBeijingMidnightMs() };
   }
   const githubCookie = parsed.cookie;
-  const manual = { outcome: "ineligible", message: "AgentRouter：GitHub 登录态失效或需要授权/二次验证；请在浏览器完成 GitHub 登录并更新 githubCookie" };
+  const manual = { outcome: "ineligible", signIn: "kept", until: nextBeijingMidnightMs(), message: "AgentRouter：GitHub 登录态失效或需要授权/二次验证；请在浏览器完成 GitHub 登录并更新 githubCookie（签到 Cookie 失效不代表模型 API Key 失效）" };
   let stage = "获取站点配置";
   try {
     const base = new URL(siteBase(provider, auth));
     if (base.protocol !== "https:" || base.username || base.password || base.pathname !== "/" || base.search || base.hash) {
-      return { outcome: "ineligible", message: "AgentRouter：自动签到要求可信的 HTTPS 站点根地址" };
+      return { outcome: "ineligible", message: "AgentRouter：自动签到要求可信的 HTTPS 站点根地址", until: nextBeijingMidnightMs() };
     }
     const publicHeaders = { Accept: "application/json", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36" };
     const siteJSON = async (path, cookie = "") => {
@@ -1454,7 +1476,7 @@ async function githubCheckin(provider, auth, parsed, signal) {
     };
     const { payload: config } = await siteJSON("/api/status");
     if (!config.data?.github_oauth || !config.data?.github_client_id) {
-      return { outcome: "ineligible", message: "AgentRouter：当前站点未启用 GitHub OAuth" };
+      return { outcome: "ineligible", message: "AgentRouter：当前站点未启用 GitHub OAuth", until: nextBeijingMidnightMs() };
     }
     stage = "建立 OAuth 登录状态";
     const { payload: init, cookie: stateCookie } = await siteJSON("/api/oauth/state?mode=login");
@@ -1502,13 +1524,17 @@ async function githubCheckin(provider, auth, parsed, signal) {
     const query = new URLSearchParams({code: callback.searchParams.get("code"), state, mode: "login"});
     const { payload: login } = await siteJSON("/api/oauth/github?" + query, "session=" + stateCookie);
     if (positiveId(login.data?.id) !== expectedId || login.message === "bind") {
-      return { outcome: "ineligible", message: "AgentRouter：GitHub 登录结果与当前账号用户 ID 不符，未将当前账号标记为已签到；请核对每个账号的 githubCookie" };
+      return { outcome: "ineligible", signIn: "kept", message: "AgentRouter：GitHub 登录结果与当前账号用户 ID 不符，未将当前账号标记为已签到；请核对每个账号的 githubCookie", until: nextBeijingMidnightMs() };
     }
     return checkinResult(login.data?.checked_in);
   } catch (error) {
     if (error === CAPTCHA) return captchaResult();
+    if (error?.httpStatus === 429 || error?.message === "site-rate-limited") {
+      const secs = Math.max(2 * 3600, Number(error?.retryAfter) || 0);
+      return { outcome: "failed", signIn: "kept", until: Date.now() + Math.min(4 * 3600_000, secs * 1000), message: "AgentRouter：站点限流（429），已退避至少 2 小时再重试" };
+    }
     // Exception text can contain cookies or one-time codes; never echo it.
-    return { outcome: "failed", message: "AgentRouter：" + stage + "失败（网络、站点响应或验证码异常），未确认签到，稍后重试" };
+    return { outcome: "failed", signIn: "kept", until: Date.now() + 60 * 60_000, message: "AgentRouter：" + stage + "失败（网络、站点响应或验证码异常），未确认签到，1 小时后重试" };
   }
 }
 
@@ -1527,11 +1553,16 @@ async function githubCheckin(provider, auth, parsed, signal) {
 async function checkinOf(getAuth, provider, options) {
   const signal = composeSignal(CHECKIN_TIMEOUT, options.signal);
   const result = await withAccount(getAuth, provider, options, signal, async (auth, key, account) => {
-    if (!auth) return { outcome: "ineligible", message: "AgentRouter：尚未登录" };
-    const attempt = await account.check(signal);
-    if (attempt) return { ...attempt.result };
+    if (!auth) return { outcome: "inactive", signIn: "expired", until: nextBeijingMidnightMs(), message: "AgentRouter：尚未登录" };
+    const attempt = await account?.check(signal);
+    if (attempt) {
+      const r = { ...attempt.result };
+      if (!r.until) r.until = nextBeijingMidnightMs();
+      return r;
+    }
+    return { outcome: "failed", signIn: "kept", until: Date.now() + 60 * 60_000, message: "AgentRouter：签到已取消或超时，未确认到账（1 小时后重试）" };
   });
-  return result ?? { outcome: "failed", message: "AgentRouter：签到已取消或超时，未确认到账" };
+  return result ?? { outcome: "failed", signIn: "kept", until: Date.now() + 60 * 60_000, message: "AgentRouter：签到已取消或超时，未确认到账" };
 }
 
 function passwordResult(r, expectedId) {
@@ -1539,6 +1570,7 @@ function passwordResult(r, expectedId) {
     if (r.why === "no-password") {
       return {
         outcome: "ineligible",
+        until: nextBeijingMidnightMs(),
         message:
           "AgentRouter：GitHub 自动签到需要额外配置 githubCookie（GitHub 登录态）；现有站点 Cookie/访问令牌不能重新完成 GitHub 登录",
       };
@@ -1546,18 +1578,24 @@ function passwordResult(r, expectedId) {
     if (r.why === "bad-password") {
       return {
         outcome: "ineligible",
-        message: "AgentRouter：站点拒绝了账号密码登录，请在站点页面核对用户名、密码及账号状态",
-        signIn: "expired",
+        until: nextBeijingMidnightMs(),
+        message: "AgentRouter：站点拒绝了账号密码登录，请在站点页面核对用户名、密码及账号状态（不影响已有模型 API Key 调用）",
+        signIn: "kept",
       };
     }
     if (r.blocked) return captchaResult();
-    return { outcome: "failed", message: `AgentRouter：登录失败（${r.why}）` };
+    const m = /^HTTP (\d+)/.exec(String(r.why || ""));
+    const code = Number(m?.[1] || 0);
+    if (code === 429 || /429|频繁|rate/i.test(String(r.why || ""))) {
+      return { outcome: "failed", signIn: "kept", until: Date.now() + 2 * 3600_000, message: `AgentRouter：登录签到被限流（${r.why}），已退避 2 小时` };
+    }
+    return { outcome: "failed", signIn: "kept", until: Date.now() + 60 * 60_000, message: `AgentRouter：登录失败（${r.why}），1 小时后重试` };
   }
   if (!r.userId) {
-    return { outcome: "failed", message: "AgentRouter：登录响应缺少有效用户 ID，无法确认签到归属" };
+    return { outcome: "failed", signIn: "kept", until: Date.now() + 60 * 60_000, message: "AgentRouter：登录响应缺少有效用户 ID，无法确认签到归属" };
   }
   if (expectedId && r.userId !== expectedId) {
-    return { outcome: "ineligible", message: "AgentRouter：登录用户 ID 与当前账号不符，请核对登录账号" };
+    return { outcome: "ineligible", signIn: "kept", until: nextBeijingMidnightMs(), message: "AgentRouter：登录用户 ID 与当前账号不符，请核对登录账号" };
   }
   return checkinResult(r.checkedIn);
 }
@@ -1922,6 +1960,7 @@ export const AgentRouterAuthPlugin = async (input, options = {}) => {
                 if (requestInit[field] === undefined) requestInit[field] = input[field];
               }
             }
+            // Rate-limit protection: stamp the account's last 429 timestamp on retry-after if upstream omits it.
             let prepared;
             try {
               prepared = await prepareRequest(target, requestInit, {
